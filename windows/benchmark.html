@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTX 2060 | Recording benchmark</title>
+<style>
+body{background:#101519;color:#eef4fa;font:16px/1.55 system-ui;max-width:850px;margin:6vh auto;padding:0 5%}
+strong,small,summary{color:#a7ee83}small{letter-spacing:.13em}h1{line-height:1.15}
+section,details{background:#1b242b;border:1px solid #34434c;border-radius:14px;padding:1.3rem;margin:1rem 0}
+label{display:block;margin:.8rem 0}input,select,button{font:inherit;color:inherit;background:#293640;padding:.45rem;border:0;border-radius:6px;max-width:95%}
+button{background:#a7ee83;color:#102014;font-weight:bold;cursor:pointer}table{width:100%;text-align:right}th:first-child{text-align:left}td,th{padding:.55rem 0;border-bottom:1px solid #39464d}section{overflow:auto}summary{cursor:pointer}
+</style>
+<main>
+<small>RTX 2060 6 GB / 1080P / 180 HZ</small>
+<h1>What does recording cost?</h1>
+<p>Compare two Intel PresentMon CSV captures locally. Files stay on this device.</p>
+<details open>
+<summary>Set up the test</summary>
+<p>Keep the NVIDIA Windows driver installed. In OBS use Game Capture and Advanced Output → Recording. Choose MKV, NVIDIA NVENC H.264, CQP 20, P5, High Quality, single pass, two B-frames and look-ahead off. Set canvas and output to 1920×1080 at 60 FPS. Verify the saved clip includes sound and gameplay.</p>
+<label>Game <select id="game"><option>CS2</option><option>Rainbow Six Siege</option><option>PUBG</option></select></label>
+<p id="route"></p>
+<p>Warm up first. In <a href="https://github.com/GameTechDev/PresentMon/releases">PresentMon</a> target only the game process. Capture 60 seconds with OBS open and idle, then repeat the same segment while recording. Keep graphics settings and FPS cap fixed. Repeat three pairs and compare the typical change. Check OBS Stats for rendering and encoding lag.</p>
+</details>
+<section>
+<label>Recording off <input type="file" accept=".csv" id="off"></label>
+<label>NVENC on <input type="file" accept=".csv" id="on"></label>
+<button id="run">Compare runs</button>
+<div id="result" role="status"></div>
+</section>
+<p>Average FPS uses total frame time. The 1% low uses the mean duration of the slowest 1% of frames. The 180 Hz budget is 5.56 ms. These are application frame intervals, not display latency or OBS output FPS.</p>
+</main>
+<script>
+function analyze(csv) {
+  const [header,...rows] = csv.trim().split(/\r?\n/)
+  // PresentMon exports numeric timing fields without embedded separators.
+  const split = line => line.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map(v => v.trim().replace(/^"|"$/g,''))
+  const fields = split(header)
+  const index = ['MsBetweenPresents','FrameTime'].map(k => fields.indexOf(k)).find(i => i >= 0)
+  if (index === undefined) throw Error('Expected a PresentMon CSV with MsBetweenPresents or FrameTime in milliseconds.')
+  const frames = []
+  const sources = new Set()
+  const keys = ['Application','ProcessID','SwapChainAddress'].map(k => fields.indexOf(k)).filter(i => i >= 0)
+  for (const line of rows) {
+    if (!line.trim()) continue
+    const cells = split(line)
+    if (cells.length !== fields.length) throw Error('Malformed CSV row. Export the capture again.')
+    sources.add(JSON.stringify(keys.map(i => cells[i])))
+    const ms = Number(cells[index])
+    if (Number.isFinite(ms) && ms > 0) frames.push(ms)
+    else if (!['','NA','N/A','0','0.0000'].includes(cells[index]) && ms !== 0) throw Error('Invalid frame time.')
+  }
+  if (sources.size > 1) throw Error('Filter each capture to one game process and one swap chain.')
+  if (frames.length < 100) throw Error('Each run needs at least 100 positive frame intervals.')
+  frames.sort((a,b) => b-a)
+  const total = values => values.reduce((sum,v) => sum+v,0)
+  const slow = frames.slice(0,Math.ceil(frames.length/100))
+  const seconds = total(frames)/1000
+  return {app:split(rows.find(line => line.trim()))[fields.indexOf('Application')],
+    metrics:[frames.length/seconds,1000*slow.length/total(slow),100*frames.filter(v => v > 1000/180).length/frames.length,seconds]}
+}
+const byId = id => document.getElementById(id)
+const game = byId('game'), result = byId('result')
+function updateRoute() {
+  byId('route').textContent = [
+    'Replay the same CS2 demo from the same timestamp and player view.',
+    'Use the same Siege benchmark segment or repeat a fixed shooting range route.',
+    'Use the same PUBG replay, camera and timestamp. Test live matches separately.'
+  ][game.selectedIndex]
+  result.replaceChildren()
+}
+game.onchange = updateRoute
+updateRoute()
+for (const id of ['off','on']) byId(id).onchange = () => result.replaceChildren()
+byId('run').onclick = async () => {
+  const files = ['off','on'].map(id => byId(id).files[0])
+  if (!files.every(Boolean)) return result.textContent = 'Choose both captures.'
+  try {
+    const [a,b] = await Promise.all(files.map(async f => analyze(await f.text())))
+    if (a.app !== b.app) throw Error('Choose captures from the same executable.')
+    const table = document.createElement('table')
+    table.innerHTML = '<tr><th>Metric</th><th>Off</th><th>On</th><th>Change</th></tr>'
+    const labels = ['Average FPS','1% low FPS','Over budget (%)','Duration (s)']
+    labels.forEach((label,i) => {
+      const x = a.metrics[i], y = b.metrics[i]
+      const delta = i === 2 ? y-x : 100*(y-x)/x
+      const row = table.insertRow()
+      const heading = document.createElement('th')
+      heading.textContent = label
+      row.append(heading)
+      for (const value of [x.toFixed(2),y.toFixed(2),(delta>0?'+':'')+delta.toFixed(2)+(i===2?' pp':'%')])
+        row.insertCell().textContent = value
+    })
+    result.replaceChildren(table)
+    if (Math.abs(b.metrics[3]/a.metrics[3]-1) > .05) result.append('Durations differ by over 5%. Repeat with matching segments.')
+  } catch (error) { result.textContent = error.message }
+}
+</script>
+</html>
